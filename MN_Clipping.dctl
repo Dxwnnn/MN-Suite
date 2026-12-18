@@ -1,0 +1,421 @@
+// ============================================================================
+//  MN Clipping  --  highlight / shadow clipping and saturation clipping
+//  DaVinci Resolve DCTL, transform-with-texture kernel (needed only for the
+//  "Sat Side-by-Side" mode, which resamples the image to half width)
+// ============================================================================
+//
+//  ---------------------------------------------------------------------------
+//  EXPECTED INPUT COLOR SPACE  (please read)
+//  ---------------------------------------------------------------------------
+//  This tool measures ENCODED (display-referred) code values, the same way a
+//  hardware waveform / vectorscope does. It does NOT detect the color space of
+//  your clip or timeline. You tell it what it receives with "Input Encoding":
+//
+//    Display referred as is   Use when the node sees a display-referred image:
+//                             Rec.709 / Gamma 2.4 / Gamma 2.2 / sRGB, with
+//                             Rec.709 primaries, full-range 0..1.
+//                             (Rec.709 and sRGB differ only in linearisation,
+//                             which code-value analysis never needs.)
+//    Scene linear to Rec709   Input is linear light. Values are converted with
+//    Scene linear to sRGB     the chosen OETF for analysis, and the result is
+//                             converted back, so the node outputs in the same
+//                             encoding it received.
+//
+//  LIMITATIONS WHEN USING OTHER WORKING SPACES
+//   * Log / scene-referred wide gamut (DaVinci Intermediate, ARRI LogC, S-Log3,
+//     V-Log, ACEScct, ACEScg ...), PQ and HLG are NOT supported. The numbers
+//     are analysed as if they were display code values, so IRE bands, clipping
+//     thresholds, skin-tone angles and saturation limits are meaningless.
+//     Put a Color Space Transform to Rec.709 / Gamma 2.4 BEFORE this node and
+//     a CST back AFTER it, or work on a separate display-referred node tree.
+//   * IRE based heatmaps and all clipping thresholds are only meaningful on a
+//     display-referred signal. IRE here means code value x 100, full range:
+//     0.0 = 0 IRE and 1.0 = 100 IRE. Legal-range (16-235) offsets are NOT
+//     applied.
+//   * P3-D65 or Rec.2020 display-referred signals: set MN_PRIMARIES in the
+//     color module below so luma and Cb/Cr use the right weights. Angles on
+//     the vectorscope then differ from Rec.709, so the 123 degree skin tone
+//     line is no longer the physical skin line. Use Hue Angle to compensate.
+//   * Values outside 0..1 are passed through unchanged where possible.
+//
+//  VERIFICATION NOTE
+//   Syntax and logic were checked outside Resolve against a stub of the DCTL
+//   environment. Not yet compiled in Resolve itself.
+//  ---------------------------------------------------------------------------
+
+// ============================================================================
+//  MN COLOR MODULE  --  IDENTICAL BLOCK IN ALL THREE .dctl FILES
+//  (If you change anything between the two "MN COLOR MODULE" markers, make the
+//   same change in MN_Balance.dctl, MN_Clipping.dctl and MN_RGB_MinMax.dctl.)
+//
+//  Everything that depends on a color space lives here and nowhere else:
+//    1. Transfer function handling  (mn_to_analysis / mn_from_analysis)
+//    2. Luma / Cb / Cr weights       (MN_PRIMARIES -> MN_KR, MN_KB)
+//    3. Saturation definition        (mn_sat)
+//  Every tool works on "analysis values" = display-referred (encoded) code
+//  values. To adapt to another working space, change this block only.
+// ============================================================================
+
+// ---- Configuration ---------------------------------------------------------
+#define MN_PRIMARIES_709    0
+#define MN_PRIMARIES_P3D65  1
+#define MN_PRIMARIES_2020   2
+
+// Primaries used for luma and Cb/Cr. Must match the primaries of the signal
+// you feed the node (the transfer function does not matter for these weights).
+#define MN_PRIMARIES        MN_PRIMARIES_709
+
+// 1 = pixel row p_Y == 0 is the BOTTOM row of the image (OpenGL style).
+// 0 = pixel row p_Y == 0 is the TOP row.
+// If scope traces / split halves appear upside-down in your Resolve version,
+// flip this single switch in all three files.
+#define MN_Y_ORIGIN_BOTTOM  1
+
+// Values of the "Input Encoding" combo box (see UI parameters in each file)
+#define MN_ENC_DISPLAY      0   // already display-referred: analyse as is
+#define MN_ENC_LIN_709      1   // scene/display linear, analyse via Rec.709 OETF
+#define MN_ENC_LIN_SRGB     2   // scene/display linear, analyse via sRGB OETF
+
+#define MN_PI               3.14159265f
+
+#if MN_PRIMARIES == MN_PRIMARIES_2020
+  #define MN_KR 0.2627f
+  #define MN_KB 0.0593f
+#elif MN_PRIMARIES == MN_PRIMARIES_P3D65
+  #define MN_KR 0.2290f
+  #define MN_KB 0.0793f
+#else
+  #define MN_KR 0.2126f
+  #define MN_KB 0.0722f
+#endif
+#define MN_KG        (1.0f - MN_KR - MN_KB)
+#define MN_CB_SCALE  (2.0f * (1.0f - MN_KB))   // Cb = (B' - Y') / MN_CB_SCALE  -> +-0.5
+#define MN_CR_SCALE  (2.0f * (1.0f - MN_KR))   // Cr = (R' - Y') / MN_CR_SCALE  -> +-0.5
+
+// ---- Small math helpers ----------------------------------------------------
+__DEVICE__ float mn_clamp01(float x)
+{
+    return _fminf(_fmaxf(x, 0.0f), 1.0f);
+}
+
+__DEVICE__ float mn_smooth(float e0, float e1, float x)
+{
+    float t = mn_clamp01((x - e0) / _fmaxf(e1 - e0, 0.000001f));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+__DEVICE__ float mn_lerp(float a, float b, float t)
+{
+    return a + (b - a) * t;
+}
+
+__DEVICE__ float3 mn_mix3(float3 a, float3 b, float t)
+{
+    return make_float3(a.x + (b.x - a.x) * t,
+                       a.y + (b.y - a.y) * t,
+                       a.z + (b.z - a.z) * t);
+}
+
+// Normalised vertical position measured from the TOP edge (0 = top, 1 = bottom)
+__DEVICE__ float mn_ny_top(int y, int h)
+{
+    float n = ((float)y + 0.5f) / (float)h;
+#if MN_Y_ORIGIN_BOTTOM
+    return 1.0f - n;
+#else
+    return n;
+#endif
+}
+
+// ---- Transfer functions ----------------------------------------------------
+__DEVICE__ float mn_oetf_709(float l)
+{
+    l = _fmaxf(l, 0.0f);
+    if (l < 0.018f) return 4.5f * l;
+    return 1.099f * _powf(l, 0.45f) - 0.099f;
+}
+
+__DEVICE__ float mn_eotf_709(float v)
+{
+    v = _fmaxf(v, 0.0f);
+    if (v < 0.081f) return v / 4.5f;
+    return _powf((v + 0.099f) / 1.099f, 1.0f / 0.45f);
+}
+
+__DEVICE__ float mn_oetf_srgb(float l)
+{
+    l = _fmaxf(l, 0.0f);
+    if (l <= 0.0031308f) return 12.92f * l;
+    return 1.055f * _powf(l, 1.0f / 2.4f) - 0.055f;
+}
+
+__DEVICE__ float mn_eotf_srgb(float v)
+{
+    v = _fmaxf(v, 0.0f);
+    if (v <= 0.04045f) return v / 12.92f;
+    return _powf((v + 0.055f) / 1.055f, 2.4f);
+}
+
+// Input value -> analysis value (display-referred code value)
+__DEVICE__ float mn_to_analysis(float v, int enc)
+{
+    if (enc == MN_ENC_LIN_709)  return mn_oetf_709(v);
+    if (enc == MN_ENC_LIN_SRGB) return mn_oetf_srgb(v);
+    return v;
+}
+
+// Analysis value -> output value (same encoding as the input)
+__DEVICE__ float mn_from_analysis(float v, int enc)
+{
+    if (enc == MN_ENC_LIN_709)  return mn_eotf_709(v);
+    if (enc == MN_ENC_LIN_SRGB) return mn_eotf_srgb(v);
+    return v;
+}
+
+__DEVICE__ float3 mn_decode3(float3 v, int enc)
+{
+    return make_float3(mn_from_analysis(v.x, enc),
+                       mn_from_analysis(v.y, enc),
+                       mn_from_analysis(v.z, enc));
+}
+
+// ---- Luma / chroma / saturation (all on encoded values) --------------------
+__DEVICE__ float mn_luma(float r, float g, float b)
+{
+    return MN_KR * r + MN_KG * g + MN_KB * b;          // Y'
+}
+
+__DEVICE__ float mn_cb(float r, float g, float b)
+{
+    return (b - mn_luma(r, g, b)) / MN_CB_SCALE;
+}
+
+__DEVICE__ float mn_cr(float r, float g, float b)
+{
+    return (r - mn_luma(r, g, b)) / MN_CR_SCALE;
+}
+
+// Vectorscope angle in degrees [0,360): 0 deg = +Cb axis, counter-clockwise,
+// +Cr up. For Rec.709 this puts red at ~103 deg and yellow at ~175 deg.
+__DEVICE__ float mn_angle_deg(float cb, float cr)
+{
+    float a = _atan2f(cr, cb) * (180.0f / MN_PI);
+    if (a < 0.0f) a += 360.0f;
+    return a;
+}
+
+// Saturation = max(R',G',B') - min(R',G',B').
+// This is not an arbitrary choice: the Cb/Cr projection of the RGB cube is a
+// hexagon, and the ratio (chroma radius) / (hexagon radius in the same
+// direction) works out to exactly max - min. So 1.0 = the outer rim of the
+// vectorscope hexagon, 0.75 = 75 percent of the way to that rim.
+__DEVICE__ float mn_sat(float r, float g, float b)
+{
+    return _fmaxf(r, _fmaxf(g, b)) - _fminf(r, _fminf(g, b));
+}
+
+// ============================================================================
+//  END OF MN COLOR MODULE
+// ============================================================================
+
+// ---- UI --------------------------------------------------------------------
+DEFINE_UI_PARAMS(p_InputEnc, Input Encoding, DCTLUI_COMBO_BOX, 0, { ENC_DISPLAY, ENC_LIN709, ENC_LINSRGB }, { Display referred as is, Scene linear to Rec709 OETF, Scene linear to sRGB OETF })
+DEFINE_UI_PARAMS(p_WhiteThr, White Threshold, DCTLUI_SLIDER_FLOAT, 0.99, 0, 1, 0.001)
+DEFINE_UI_PARAMS(p_BlackThr, Black Threshold, DCTLUI_SLIDER_FLOAT, 0.01, 0, 1, 0.001)
+DEFINE_UI_PARAMS(p_Darken, Darken Background, DCTLUI_SLIDER_FLOAT, 0, 0, 1, 0.001)
+DEFINE_UI_PARAMS(p_White, White, DCTLUI_CHECK_BOX, 1)
+DEFINE_UI_PARAMS(p_Black, Black, DCTLUI_CHECK_BOX, 1)
+DEFINE_UI_PARAMS(p_Enhanced, Enhanced Clipping, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_Split4, 4-Way Split, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_Sat10075, Sat 100% + 75%, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_Sat100, Sat 100, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_SatEnh, Sat Enhanced Clipping, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_SatSbS, Sat Side-by-Side, DCTLUI_CHECK_BOX, 0)
+
+// ---- Tunable constants -----------------------------------------------------
+// How a pixel counts as clipped. Modes: 0 = luma Y', 1 = ANY channel, 2 = ALL channels.
+//  White: ANY channel at/above the threshold (catches single-channel clipping,
+//         e.g. red blown on skin).
+//  Black: ALL channels at/below the threshold (true crushed black; a single
+//         channel at 0 is a saturation/gamut matter, covered by the Sat modes).
+#define MN_MODE_LUMA   0
+#define MN_MODE_ANY    1
+#define MN_MODE_ALL    2
+#define MN_WHITE_MODE  MN_MODE_ANY
+#define MN_BLACK_MODE  MN_MODE_ALL
+
+// Saturation (max - min, see color module): "100" = on the vectorscope rim.
+#define MN_SAT_FULL    0.995f
+#define MN_SAT_HIGH    0.75f
+
+// Plain indicators blend with the image at this opacity. Enhanced indicators
+// are solid, and the rest of the image is shown in greyscale for contrast.
+#define MN_PLAIN_OPACITY  0.60f
+
+#define MN_COL_WHITE_CLIP  make_float3(1.00f, 0.00f, 0.00f)
+#define MN_COL_BLACK_CLIP  make_float3(0.00f, 0.35f, 1.00f)
+#define MN_COL_SAT100      make_float3(1.00f, 0.00f, 1.00f)
+#define MN_COL_SAT75       make_float3(1.00f, 0.90f, 0.00f)
+
+// ---- Clip tests (on analysis values) ---------------------------------------
+__DEVICE__ int mn_white_hit(float r, float g, float b, float thr)
+{
+#if MN_WHITE_MODE == MN_MODE_LUMA
+    if (mn_luma(r, g, b) >= thr) return 1;
+    return 0;
+#elif MN_WHITE_MODE == MN_MODE_ALL
+    if (r >= thr && g >= thr && b >= thr) return 1;
+    return 0;
+#else
+    if (r >= thr || g >= thr || b >= thr) return 1;
+    return 0;
+#endif
+}
+
+__DEVICE__ int mn_black_hit(float r, float g, float b, float thr)
+{
+#if MN_BLACK_MODE == MN_MODE_LUMA
+    if (mn_luma(r, g, b) <= thr) return 1;
+    return 0;
+#elif MN_BLACK_MODE == MN_MODE_ANY
+    if (r <= thr || g <= thr || b <= thr) return 1;
+    return 0;
+#else
+    if (r <= thr && g <= thr && b <= thr) return 1;
+    return 0;
+#endif
+}
+
+__DEVICE__ float3 mn_overlay(float3 base, float3 col, int enhanced)
+{
+    if (enhanced) return col;
+    return mn_mix3(base, col, MN_PLAIN_OPACITY);
+}
+
+// ---- Composite one pixel ---------------------------------------------------
+// satMode: 0 = off, 1 = 100% + 75%, 2 = 100% only.
+// Later overlays win: 75% < 100% < black < white.
+__DEVICE__ float3 mn_clip_compose(float r, float g, float b,
+                                  int useWhite, int useBlack, int satMode,
+                                  int enhanced, int satEnhanced,
+                                  float wThr, float bThr, float darken)
+{
+    int wHit = 0;
+    int bHit = 0;
+    if (useWhite) wHit = mn_white_hit(r, g, b, wThr);
+    if (useBlack) bHit = mn_black_hit(r, g, b, bThr);
+
+    float satv = mn_sat(r, g, b);
+    int s100 = 0;
+    int s75  = 0;
+    if (satMode != 0 && satv >= MN_SAT_FULL) s100 = 1;
+    else if (satMode == 1 && satv >= MN_SAT_HIGH) s75 = 1;
+
+    int bgGray = 0;
+    if ((useWhite || useBlack) && enhanced) bgGray = 1;
+    if (satMode != 0 && satEnhanced) bgGray = 1;
+
+    float3 base = make_float3(r, g, b);
+    if (bgGray)
+    {
+        float gl = mn_luma(r, g, b);
+        base = make_float3(gl, gl, gl);
+    }
+
+    float k = 1.0f - mn_clamp01(darken);
+    float3 res = make_float3(base.x * k, base.y * k, base.z * k);
+
+    if (s75)  res = mn_overlay(base, MN_COL_SAT75,       satEnhanced);
+    if (s100) res = mn_overlay(base, MN_COL_SAT100,      satEnhanced);
+    if (bHit) res = mn_overlay(base, MN_COL_BLACK_CLIP,  enhanced);
+    if (wHit) res = mn_overlay(base, MN_COL_WHITE_CLIP,  enhanced);
+    return res;
+}
+
+// ---- Kernel ----------------------------------------------------------------
+__DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, __TEXTURE__ p_TexR, __TEXTURE__ p_TexG, __TEXTURE__ p_TexB)
+{
+    int enc = p_InputEnc;
+    float3 white = make_float3(1.0f, 1.0f, 1.0f);
+
+    int satMode = 0;
+    if (p_Sat10075) satMode = 1;
+    else if (p_Sat100) satMode = 2;
+
+    // ---- Sat Side-by-Side: original | saturation view, each squeezed to 50% width.
+    // Each output pixel averages two neighbouring source columns.
+    if (p_SatSbS)
+    {
+        int halfW = p_Width / 2;
+        if (_fabs(((float)p_X + 0.5f) - (float)halfW) < 1.0f) return white;
+
+        int lx = p_X;
+        int isRight = 0;
+        if (p_X >= halfW) { lx = p_X - halfW; isRight = 1; }
+
+        int xa = 2 * lx;
+        int xb = xa + 1;
+        if (xa > p_Width - 1) xa = p_Width - 1;
+        if (xb > p_Width - 1) xb = p_Width - 1;
+
+        float aR = _tex2D(p_TexR, xa, p_Y);
+        float aG = _tex2D(p_TexG, xa, p_Y);
+        float aB = _tex2D(p_TexB, xa, p_Y);
+        float bR = _tex2D(p_TexR, xb, p_Y);
+        float bG = _tex2D(p_TexG, xb, p_Y);
+        float bB = _tex2D(p_TexB, xb, p_Y);
+
+        if (isRight == 0)
+        {
+            return make_float3(0.5f * (aR + bR), 0.5f * (aG + bG), 0.5f * (aB + bB));
+        }
+
+        int sm = satMode;
+        if (sm == 0) sm = 1;      // nothing chosen: show 100% + 75%
+        float3 va = mn_clip_compose(mn_to_analysis(aR, enc), mn_to_analysis(aG, enc), mn_to_analysis(aB, enc),
+                                    0, 0, sm, 0, p_SatEnh, p_WhiteThr, p_BlackThr, p_Darken);
+        float3 vb = mn_clip_compose(mn_to_analysis(bR, enc), mn_to_analysis(bG, enc), mn_to_analysis(bB, enc),
+                                    0, 0, sm, 0, p_SatEnh, p_WhiteThr, p_BlackThr, p_Darken);
+        return mn_decode3(mn_mix3(va, vb, 0.5f), enc);
+    }
+
+    float oR = _tex2D(p_TexR, p_X, p_Y);
+    float oG = _tex2D(p_TexG, p_X, p_Y);
+    float oB = _tex2D(p_TexB, p_X, p_Y);
+    float3 orig = make_float3(oR, oG, oB);
+
+    float ar = mn_to_analysis(oR, enc);
+    float ag = mn_to_analysis(oG, enc);
+    float ab = mn_to_analysis(oB, enc);
+
+    // ---- 4-Way Split (wipe style, crossing at the image centre):
+    //      top-left original | top-right white | bottom-left black | bottom-right combined.
+    //      Uses its own fixed White/Black selection, ignores the White/Black checkboxes.
+    if (p_Split4)
+    {
+        float px = (float)p_X + 0.5f;
+        float py = mn_ny_top(p_Y, p_Height) * (float)p_Height;
+        float cx = 0.5f * (float)p_Width;
+        float cy = 0.5f * (float)p_Height;
+        if (_fabs(px - cx) < 1.0f || _fabs(py - cy) < 1.0f) return white;
+
+        int right  = (px >= cx) ? 1 : 0;
+        int bottom = (py >= cy) ? 1 : 0;
+        if (right == 0 && bottom == 0) return orig;
+
+        int uw = 0;
+        int ub = 0;
+        if (right == 1 && bottom == 0) { uw = 1; ub = 0; }
+        else if (right == 0 && bottom == 1) { uw = 0; ub = 1; }
+        else { uw = 1; ub = 1; }
+        float3 v = mn_clip_compose(ar, ag, ab, uw, ub, 0, p_Enhanced, 0, p_WhiteThr, p_BlackThr, p_Darken);
+        return mn_decode3(v, enc);
+    }
+
+    // ---- Normal view. With nothing enabled the node is a pass-through.
+    if (p_White == 0 && p_Black == 0 && satMode == 0) return orig;
+
+    float3 vis = mn_clip_compose(ar, ag, ab, p_White, p_Black, satMode,
+                                 p_Enhanced, p_SatEnh, p_WhiteThr, p_BlackThr, p_Darken);
+    return mn_decode3(vis, enc);
+}

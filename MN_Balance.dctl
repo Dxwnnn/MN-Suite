@@ -1,0 +1,439 @@
+// ============================================================================
+//  MN Balance  --  skin tone line, exposure / saturation heatmaps, neutrals
+//  DaVinci Resolve DCTL, per-pixel transform kernel
+// ============================================================================
+//
+//  ---------------------------------------------------------------------------
+//  EXPECTED INPUT COLOR SPACE  (please read)
+//  ---------------------------------------------------------------------------
+//  This tool measures ENCODED (display-referred) code values, the same way a
+//  hardware waveform / vectorscope does. It does NOT detect the color space of
+//  your clip or timeline. You tell it what it receives with "Input Encoding":
+//
+//    Display referred as is   Use when the node sees a display-referred image:
+//                             Rec.709 / Gamma 2.4 / Gamma 2.2 / sRGB, with
+//                             Rec.709 primaries, full-range 0..1.
+//                             (Rec.709 and sRGB differ only in linearisation,
+//                             which code-value analysis never needs.)
+//    Scene linear to Rec709   Input is linear light. Values are converted with
+//    Scene linear to sRGB     the chosen OETF for analysis, and the result is
+//                             converted back, so the node outputs in the same
+//                             encoding it received.
+//
+//  LIMITATIONS WHEN USING OTHER WORKING SPACES
+//   * Log / scene-referred wide gamut (DaVinci Intermediate, ARRI LogC, S-Log3,
+//     V-Log, ACEScct, ACEScg ...), PQ and HLG are NOT supported. The numbers
+//     are analysed as if they were display code values, so IRE bands, clipping
+//     thresholds, skin-tone angles and saturation limits are meaningless.
+//     Put a Color Space Transform to Rec.709 / Gamma 2.4 BEFORE this node and
+//     a CST back AFTER it, or work on a separate display-referred node tree.
+//   * IRE based heatmaps and all clipping thresholds are only meaningful on a
+//     display-referred signal. IRE here means code value x 100, full range:
+//     0.0 = 0 IRE and 1.0 = 100 IRE. Legal-range (16-235) offsets are NOT
+//     applied.
+//   * P3-D65 or Rec.2020 display-referred signals: set MN_PRIMARIES in the
+//     color module below so luma and Cb/Cr use the right weights. Angles on
+//     the vectorscope then differ from Rec.709, so the 123 degree skin tone
+//     line is no longer the physical skin line. Use Hue Angle to compensate.
+//   * Values outside 0..1 are passed through unchanged where possible.
+//
+//  VERIFICATION NOTE
+//   Syntax and logic were checked outside Resolve against a stub of the DCTL
+//   environment. Not yet compiled in Resolve itself.
+//  ---------------------------------------------------------------------------
+
+// ============================================================================
+//  MN COLOR MODULE  --  IDENTICAL BLOCK IN ALL THREE .dctl FILES
+//  (If you change anything between the two "MN COLOR MODULE" markers, make the
+//   same change in MN_Balance.dctl, MN_Clipping.dctl and MN_RGB_MinMax.dctl.)
+//
+//  Everything that depends on a color space lives here and nowhere else:
+//    1. Transfer function handling  (mn_to_analysis / mn_from_analysis)
+//    2. Luma / Cb / Cr weights       (MN_PRIMARIES -> MN_KR, MN_KB)
+//    3. Saturation definition        (mn_sat)
+//  Every tool works on "analysis values" = display-referred (encoded) code
+//  values. To adapt to another working space, change this block only.
+// ============================================================================
+
+// ---- Configuration ---------------------------------------------------------
+#define MN_PRIMARIES_709    0
+#define MN_PRIMARIES_P3D65  1
+#define MN_PRIMARIES_2020   2
+
+// Primaries used for luma and Cb/Cr. Must match the primaries of the signal
+// you feed the node (the transfer function does not matter for these weights).
+#define MN_PRIMARIES        MN_PRIMARIES_709
+
+// 1 = pixel row p_Y == 0 is the BOTTOM row of the image (OpenGL style).
+// 0 = pixel row p_Y == 0 is the TOP row.
+// If scope traces / split halves appear upside-down in your Resolve version,
+// flip this single switch in all three files.
+#define MN_Y_ORIGIN_BOTTOM  1
+
+// Values of the "Input Encoding" combo box (see UI parameters in each file)
+#define MN_ENC_DISPLAY      0   // already display-referred: analyse as is
+#define MN_ENC_LIN_709      1   // scene/display linear, analyse via Rec.709 OETF
+#define MN_ENC_LIN_SRGB     2   // scene/display linear, analyse via sRGB OETF
+
+#define MN_PI               3.14159265f
+
+#if MN_PRIMARIES == MN_PRIMARIES_2020
+  #define MN_KR 0.2627f
+  #define MN_KB 0.0593f
+#elif MN_PRIMARIES == MN_PRIMARIES_P3D65
+  #define MN_KR 0.2290f
+  #define MN_KB 0.0793f
+#else
+  #define MN_KR 0.2126f
+  #define MN_KB 0.0722f
+#endif
+#define MN_KG        (1.0f - MN_KR - MN_KB)
+#define MN_CB_SCALE  (2.0f * (1.0f - MN_KB))   // Cb = (B' - Y') / MN_CB_SCALE  -> +-0.5
+#define MN_CR_SCALE  (2.0f * (1.0f - MN_KR))   // Cr = (R' - Y') / MN_CR_SCALE  -> +-0.5
+
+// ---- Small math helpers ----------------------------------------------------
+__DEVICE__ float mn_clamp01(float x)
+{
+    return _fminf(_fmaxf(x, 0.0f), 1.0f);
+}
+
+__DEVICE__ float mn_smooth(float e0, float e1, float x)
+{
+    float t = mn_clamp01((x - e0) / _fmaxf(e1 - e0, 0.000001f));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+__DEVICE__ float mn_lerp(float a, float b, float t)
+{
+    return a + (b - a) * t;
+}
+
+__DEVICE__ float3 mn_mix3(float3 a, float3 b, float t)
+{
+    return make_float3(a.x + (b.x - a.x) * t,
+                       a.y + (b.y - a.y) * t,
+                       a.z + (b.z - a.z) * t);
+}
+
+// Normalised vertical position measured from the TOP edge (0 = top, 1 = bottom)
+__DEVICE__ float mn_ny_top(int y, int h)
+{
+    float n = ((float)y + 0.5f) / (float)h;
+#if MN_Y_ORIGIN_BOTTOM
+    return 1.0f - n;
+#else
+    return n;
+#endif
+}
+
+// ---- Transfer functions ----------------------------------------------------
+__DEVICE__ float mn_oetf_709(float l)
+{
+    l = _fmaxf(l, 0.0f);
+    if (l < 0.018f) return 4.5f * l;
+    return 1.099f * _powf(l, 0.45f) - 0.099f;
+}
+
+__DEVICE__ float mn_eotf_709(float v)
+{
+    v = _fmaxf(v, 0.0f);
+    if (v < 0.081f) return v / 4.5f;
+    return _powf((v + 0.099f) / 1.099f, 1.0f / 0.45f);
+}
+
+__DEVICE__ float mn_oetf_srgb(float l)
+{
+    l = _fmaxf(l, 0.0f);
+    if (l <= 0.0031308f) return 12.92f * l;
+    return 1.055f * _powf(l, 1.0f / 2.4f) - 0.055f;
+}
+
+__DEVICE__ float mn_eotf_srgb(float v)
+{
+    v = _fmaxf(v, 0.0f);
+    if (v <= 0.04045f) return v / 12.92f;
+    return _powf((v + 0.055f) / 1.055f, 2.4f);
+}
+
+// Input value -> analysis value (display-referred code value)
+__DEVICE__ float mn_to_analysis(float v, int enc)
+{
+    if (enc == MN_ENC_LIN_709)  return mn_oetf_709(v);
+    if (enc == MN_ENC_LIN_SRGB) return mn_oetf_srgb(v);
+    return v;
+}
+
+// Analysis value -> output value (same encoding as the input)
+__DEVICE__ float mn_from_analysis(float v, int enc)
+{
+    if (enc == MN_ENC_LIN_709)  return mn_eotf_709(v);
+    if (enc == MN_ENC_LIN_SRGB) return mn_eotf_srgb(v);
+    return v;
+}
+
+__DEVICE__ float3 mn_decode3(float3 v, int enc)
+{
+    return make_float3(mn_from_analysis(v.x, enc),
+                       mn_from_analysis(v.y, enc),
+                       mn_from_analysis(v.z, enc));
+}
+
+// ---- Luma / chroma / saturation (all on encoded values) --------------------
+__DEVICE__ float mn_luma(float r, float g, float b)
+{
+    return MN_KR * r + MN_KG * g + MN_KB * b;          // Y'
+}
+
+__DEVICE__ float mn_cb(float r, float g, float b)
+{
+    return (b - mn_luma(r, g, b)) / MN_CB_SCALE;
+}
+
+__DEVICE__ float mn_cr(float r, float g, float b)
+{
+    return (r - mn_luma(r, g, b)) / MN_CR_SCALE;
+}
+
+// Vectorscope angle in degrees [0,360): 0 deg = +Cb axis, counter-clockwise,
+// +Cr up. For Rec.709 this puts red at ~103 deg and yellow at ~175 deg.
+__DEVICE__ float mn_angle_deg(float cb, float cr)
+{
+    float a = _atan2f(cr, cb) * (180.0f / MN_PI);
+    if (a < 0.0f) a += 360.0f;
+    return a;
+}
+
+// Saturation = max(R',G',B') - min(R',G',B').
+// This is not an arbitrary choice: the Cb/Cr projection of the RGB cube is a
+// hexagon, and the ratio (chroma radius) / (hexagon radius in the same
+// direction) works out to exactly max - min. So 1.0 = the outer rim of the
+// vectorscope hexagon, 0.75 = 75 percent of the way to that rim.
+__DEVICE__ float mn_sat(float r, float g, float b)
+{
+    return _fmaxf(r, _fmaxf(g, b)) - _fminf(r, _fminf(g, b));
+}
+
+// ============================================================================
+//  END OF MN COLOR MODULE
+// ============================================================================
+
+// ---- UI --------------------------------------------------------------------
+DEFINE_UI_PARAMS(p_InputEnc, Input Encoding, DCTLUI_COMBO_BOX, 0, { ENC_DISPLAY, ENC_LIN709, ENC_LINSRGB }, { Display referred as is, Scene linear to Rec709 OETF, Scene linear to sRGB OETF })
+DEFINE_UI_PARAMS(p_SkinRange, Skin Tone Range, DCTLUI_SLIDER_FLOAT, 0.5, 0, 1, 0.001)
+DEFINE_UI_PARAMS(p_Deviations, Deviations, DCTLUI_SLIDER_FLOAT, 1, 0, 2, 0.001)
+DEFINE_UI_PARAMS(p_HueAngle, Hue Angle, DCTLUI_SLIDER_FLOAT, 0, -180, 180, 0.1)
+DEFINE_UI_PARAMS(p_SplitPos, Split Position, DCTLUI_SLIDER_FLOAT, 0.5, 0, 1, 0.001)
+DEFINE_UI_PARAMS(p_SkinInd, Skin Tone Indicator, DCTLUI_CHECK_BOX, 1)
+DEFINE_UI_PARAMS(p_ExpoHeat, Exposure Heatmap, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_SatHeat, Saturation Heatmap, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_GrayOut, Gray Out Non-Skin Areas, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_SplitH, Split Horizontally, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_SplitV, Split Vertically, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_Split4, Split 4-Way, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_Neutrals, Highlight Neutrals, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_Mono, Monochrome, DCTLUI_CHECK_BOX, 0)
+
+// ---- Tunable constants (all adjustable) ------------------------------------
+// Skin tone line on a Rec.709 Y'CbCr vectorscope, degrees counter-clockwise
+// from +Cb (Cb right, Cr up). Hue Angle is added to this.
+#define MN_SKIN_LINE_DEG            123.0f
+// "Skin Tone Range" 0..1 maps to a half-width of 0..MN_SKIN_MAX_HALF_WIDTH_DEG
+// (default slider 0.5 -> +-15 degrees around the line).
+#define MN_SKIN_MAX_HALF_WIDTH_DEG  30.0f
+#define MN_SKIN_EDGE_SOFT_DEG       4.0f     // soft falloff outside the band
+// "Deviations" = chroma tolerance. Skin chroma radius (sqrt(Cb^2+Cr^2), full
+// scale +-0.5) is accepted within CENTER +- Deviations * SIGMA.
+#define MN_SKIN_CHROMA_CENTER       0.11f
+#define MN_SKIN_CHROMA_SIGMA        0.05f
+#define MN_SKIN_CHROMA_EDGE         0.02f    // soft falloff outside tolerance
+#define MN_SKIN_MIN_CHROMA          0.02f    // below this hue is meaningless
+// Neutral = saturation (max - min) below this threshold.
+#define MN_NEUTRAL_THRESHOLD        0.02f
+// Opacity of the colored overlays
+#define MN_SKIN_OVERLAY_OPACITY     0.65f
+#define MN_NEUTRAL_OVERLAY_OPACITY  0.75f
+// 0: Monochrome greys the base layer only, so indicator colors stay visible.
+// 1: Monochrome also greys the indicator overlays.
+#define MN_MONO_AFFECTS_OVERLAYS    0
+// 1: "Split Horizontally" = left/right halves, "Split Vertically" = top/bottom.
+// 0: swapped.
+#define MN_SPLIT_HORIZONTAL_IS_LEFT_RIGHT  1
+
+#define MN_SKIN_COLOR     make_float3(0.10f, 1.00f, 0.20f)
+#define MN_NEUTRAL_COLOR  make_float3(0.25f, 0.55f, 1.00f)
+
+// ---- Skin tone mask --------------------------------------------------------
+// Returns 0..1. Pixel must lie inside the angular band around the skin line,
+// inside the chroma window, and have enough chroma for its hue to mean anything.
+__DEVICE__ float mn_skin_mask(float r, float g, float b,
+                              float lineDeg, float halfWidthDeg, float chromaSigmas)
+{
+    float cb  = mn_cb(r, g, b);
+    float cr  = mn_cr(r, g, b);
+    float rad = _sqrtf(cb * cb + cr * cr);
+
+    float d = mn_angle_deg(cb, cr) - lineDeg;
+    d = d - 360.0f * _floorf((d + 180.0f) / 360.0f);     // wrap to [-180,180)
+    d = _fabs(d);
+    float wA = 1.0f - mn_smooth(halfWidthDeg, halfWidthDeg + MN_SKIN_EDGE_SOFT_DEG, d);
+
+    float tol = chromaSigmas * MN_SKIN_CHROMA_SIGMA;
+    float wC  = 1.0f - mn_smooth(tol, tol + MN_SKIN_CHROMA_EDGE, _fabs(rad - MN_SKIN_CHROMA_CENTER));
+
+    float wN  = mn_smooth(MN_SKIN_MIN_CHROMA, MN_SKIN_MIN_CHROMA + 0.01f, rad);
+    return wA * wC * wN;
+}
+
+// ---- Heatmaps --------------------------------------------------------------
+// IRE bands on Y' (code value x 100). Gray band shows the image luma.
+__DEVICE__ float3 mn_exposure_false_color(float luma)
+{
+    float ire = luma * 100.0f;
+    if (ire < 2.0f)  return make_float3(0.35f, 0.00f, 0.55f);   //  0-2   crushed
+    if (ire < 10.0f) return make_float3(0.10f, 0.25f, 0.95f);   //  2-10  deep shadow
+    if (ire < 25.0f) return make_float3(0.00f, 0.75f, 0.85f);   // 10-25  shadow
+    if (ire < 40.0f) return make_float3(0.10f, 0.70f, 0.20f);   // 25-40  low mid
+    if (ire < 55.0f) return make_float3(luma, luma, luma);      // 40-55  mid grey
+    if (ire < 70.0f) return make_float3(1.00f, 0.55f, 0.75f);   // 55-70  skin range
+    if (ire < 85.0f) return make_float3(1.00f, 0.90f, 0.10f);   // 70-85  highlight
+    if (ire < 97.0f) return make_float3(1.00f, 0.50f, 0.00f);   // 85-97  hot
+    return make_float3(1.00f, 0.00f, 0.00f);                    // 97+    clipping
+}
+
+// 0 -> deep blue, 0.25 -> cyan, 0.5 -> green, 0.75 -> yellow, 1 -> red
+__DEVICE__ float3 mn_saturation_ramp(float s)
+{
+    float t = mn_clamp01(s) * 4.0f;
+    float3 c0 = make_float3(0.05f, 0.05f, 0.50f);
+    float3 c1 = make_float3(0.00f, 0.70f, 1.00f);
+    float3 c2 = make_float3(0.10f, 0.85f, 0.20f);
+    float3 c3 = make_float3(1.00f, 0.90f, 0.00f);
+    float3 c4 = make_float3(1.00f, 0.00f, 0.00f);
+    if (t < 1.0f) return mn_mix3(c0, c1, t);
+    if (t < 2.0f) return mn_mix3(c1, c2, t - 1.0f);
+    if (t < 3.0f) return mn_mix3(c2, c3, t - 2.0f);
+    return mn_mix3(c3, c4, t - 3.0f);
+}
+
+// Skin mask quadrant: dim greyscale image, mask in indicator color.
+__DEVICE__ float3 mn_skin_mask_view(float r, float g, float b,
+                                    float lineDeg, float halfWidthDeg, float chromaSigmas)
+{
+    float m  = mn_skin_mask(r, g, b, lineDeg, halfWidthDeg, chromaSigmas);
+    float gl = 0.35f * mn_luma(r, g, b);
+    return mn_mix3(make_float3(gl, gl, gl), MN_SKIN_COLOR, m);
+}
+
+// ---- Full result view (everything except the split logic) ------------------
+__DEVICE__ float3 mn_balance_vis(float ar, float ag, float ab,
+                                 int expo, int satHeat, int grayOut, int neutrals, int skinInd, int mono,
+                                 float lineDeg, float halfWidthDeg, float chromaSigmas)
+{
+    float luma = mn_luma(ar, ag, ab);
+    float satv = mn_sat(ar, ag, ab);
+    float3 base = make_float3(ar, ag, ab);
+
+    if (expo || satHeat)
+    {
+        float3 he = mn_exposure_false_color(luma);
+        float3 hs = mn_saturation_ramp(satv);
+        if (expo && satHeat) base = mn_mix3(he, hs, 0.5f);   // both on: 50/50 blend
+        else if (expo)       base = he;
+        else                 base = hs;
+    }
+
+    if (mono)
+    {
+        float gm = mn_luma(base.x, base.y, base.z);
+        base = make_float3(gm, gm, gm);
+    }
+
+    float mask = 0.0f;
+    if (grayOut || skinInd) mask = mn_skin_mask(ar, ag, ab, lineDeg, halfWidthDeg, chromaSigmas);
+
+    if (grayOut)
+    {
+        float gg = mn_luma(base.x, base.y, base.z);
+        base = mn_mix3(make_float3(gg, gg, gg), base, mask);
+    }
+
+    if (neutrals)
+    {
+        float wNeu = 1.0f - mn_smooth(MN_NEUTRAL_THRESHOLD, MN_NEUTRAL_THRESHOLD + 0.01f, satv);
+        base = mn_mix3(base, MN_NEUTRAL_COLOR, wNeu * MN_NEUTRAL_OVERLAY_OPACITY);
+    }
+
+    if (skinInd)
+    {
+        base = mn_mix3(base, MN_SKIN_COLOR, mask * MN_SKIN_OVERLAY_OPACITY);
+    }
+
+#if MN_MONO_AFFECTS_OVERLAYS
+    if (mono)
+    {
+        float go = mn_luma(base.x, base.y, base.z);
+        base = make_float3(go, go, go);
+    }
+#endif
+    return base;
+}
+
+// ---- Kernel ----------------------------------------------------------------
+__DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p_R, float p_G, float p_B)
+{
+    int enc = p_InputEnc;
+    float3 orig  = make_float3(p_R, p_G, p_B);
+    float3 white = make_float3(1.0f, 1.0f, 1.0f);
+
+    float ar = mn_to_analysis(p_R, enc);
+    float ag = mn_to_analysis(p_G, enc);
+    float ab = mn_to_analysis(p_B, enc);
+
+    float lineDeg = MN_SKIN_LINE_DEG + p_HueAngle;
+    float halfW   = p_SkinRange * MN_SKIN_MAX_HALF_WIDTH_DEG;
+
+    float px = (float)p_X + 0.5f;
+    float py = mn_ny_top(p_Y, p_Height) * (float)p_Height;   // pixels from TOP
+    float sx = p_SplitPos * (float)p_Width;
+    float sy = p_SplitPos * (float)p_Height;
+
+    // Priority: 4-Way > left/right split > top/bottom split
+    if (p_Split4)
+    {
+        if (_fabs(px - sx) < 1.0f || _fabs(py - sy) < 1.0f) return white;
+        int right  = (px >= sx) ? 1 : 0;
+        int bottom = (py >= sy) ? 1 : 0;
+        if (right == 0 && bottom == 0) return orig;                         // original
+        float3 v = make_float3(0.0f, 0.0f, 0.0f);
+        if (right == 1 && bottom == 0)      v = mn_exposure_false_color(mn_luma(ar, ag, ab));
+        else if (right == 0 && bottom == 1) v = mn_saturation_ramp(mn_sat(ar, ag, ab));
+        else                                v = mn_skin_mask_view(ar, ag, ab, lineDeg, halfW, p_Deviations);
+        return mn_decode3(v, enc);
+    }
+
+    int lrSplit = 0;
+    int tbSplit = 0;
+#if MN_SPLIT_HORIZONTAL_IS_LEFT_RIGHT
+    lrSplit = p_SplitH;
+    tbSplit = p_SplitV;
+#else
+    lrSplit = p_SplitV;
+    tbSplit = p_SplitH;
+#endif
+
+    if (lrSplit)
+    {
+        if (_fabs(px - sx) < 1.0f) return white;
+        if (px < sx) return orig;
+    }
+    else if (tbSplit)
+    {
+        if (_fabs(py - sy) < 1.0f) return white;
+        if (py < sy) return orig;
+    }
+
+    float3 vis = mn_balance_vis(ar, ag, ab,
+                                p_ExpoHeat, p_SatHeat, p_GrayOut, p_Neutrals, p_SkinInd, p_Mono,
+                                lineDeg, halfW, p_Deviations);
+    return mn_decode3(vis, enc);
+}

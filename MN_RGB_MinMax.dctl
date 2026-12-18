@@ -1,0 +1,458 @@
+// ============================================================================
+//  MN RGB MinMax  --  RGB / luma parade and waveform with min/max traces
+//  DaVinci Resolve DCTL, transform-with-texture kernel
+//
+//  HOW IT WORKS / PERFORMANCE
+//  DCTL has no shared memory between pixels, so every OUTPUT pixel scans the
+//  source column(s) that belong to its scope column. Cost per output pixel is
+//  roughly (source columns per scope column) x (rows / MN_SAMPLE_STRIDE_Y).
+//  With both strides at 1 the result is exact (true column maxima / minima, a
+//  histogram bin that sees every pixel) but heavy; fine on HD, slow on UHD.
+//  Raise MN_SAMPLE_STRIDE_Y / MN_SAMPLE_STRIDE_X for speed. A stride above 1
+//  can MISS the true peak of a column (thin specular, single clipped pixel),
+//  so clipping indicators may under-report. Keep it at 1 when verifying clipping.
+// ============================================================================
+//
+//  ---------------------------------------------------------------------------
+//  EXPECTED INPUT COLOR SPACE  (please read)
+//  ---------------------------------------------------------------------------
+//  This tool measures ENCODED (display-referred) code values, the same way a
+//  hardware waveform / vectorscope does. It does NOT detect the color space of
+//  your clip or timeline. You tell it what it receives with "Input Encoding":
+//
+//    Display referred as is   Use when the node sees a display-referred image:
+//                             Rec.709 / Gamma 2.4 / Gamma 2.2 / sRGB, with
+//                             Rec.709 primaries, full-range 0..1.
+//                             (Rec.709 and sRGB differ only in linearisation,
+//                             which code-value analysis never needs.)
+//    Scene linear to Rec709   Input is linear light. Values are converted with
+//    Scene linear to sRGB     the chosen OETF for analysis, and the result is
+//                             converted back, so the node outputs in the same
+//                             encoding it received.
+//
+//  LIMITATIONS WHEN USING OTHER WORKING SPACES
+//   * Log / scene-referred wide gamut (DaVinci Intermediate, ARRI LogC, S-Log3,
+//     V-Log, ACEScct, ACEScg ...), PQ and HLG are NOT supported. The numbers
+//     are analysed as if they were display code values, so IRE bands, clipping
+//     thresholds, skin-tone angles and saturation limits are meaningless.
+//     Put a Color Space Transform to Rec.709 / Gamma 2.4 BEFORE this node and
+//     a CST back AFTER it, or work on a separate display-referred node tree.
+//   * IRE based heatmaps and all clipping thresholds are only meaningful on a
+//     display-referred signal. IRE here means code value x 100, full range:
+//     0.0 = 0 IRE and 1.0 = 100 IRE. Legal-range (16-235) offsets are NOT
+//     applied.
+//   * P3-D65 or Rec.2020 display-referred signals: set MN_PRIMARIES in the
+//     color module below so luma and Cb/Cr use the right weights. Angles on
+//     the vectorscope then differ from Rec.709, so the 123 degree skin tone
+//     line is no longer the physical skin line. Use Hue Angle to compensate.
+//   * Values outside 0..1 are passed through unchanged where possible.
+//
+//  VERIFICATION NOTE
+//   Syntax and logic were checked outside Resolve against a stub of the DCTL
+//   environment. Not yet compiled in Resolve itself.
+//  ---------------------------------------------------------------------------
+
+// ============================================================================
+//  MN COLOR MODULE  --  IDENTICAL BLOCK IN ALL THREE .dctl FILES
+//  (If you change anything between the two "MN COLOR MODULE" markers, make the
+//   same change in MN_Balance.dctl, MN_Clipping.dctl and MN_RGB_MinMax.dctl.)
+//
+//  Everything that depends on a color space lives here and nowhere else:
+//    1. Transfer function handling  (mn_to_analysis / mn_from_analysis)
+//    2. Luma / Cb / Cr weights       (MN_PRIMARIES -> MN_KR, MN_KB)
+//    3. Saturation definition        (mn_sat)
+//  Every tool works on "analysis values" = display-referred (encoded) code
+//  values. To adapt to another working space, change this block only.
+// ============================================================================
+
+// ---- Configuration ---------------------------------------------------------
+#define MN_PRIMARIES_709    0
+#define MN_PRIMARIES_P3D65  1
+#define MN_PRIMARIES_2020   2
+
+// Primaries used for luma and Cb/Cr. Must match the primaries of the signal
+// you feed the node (the transfer function does not matter for these weights).
+#define MN_PRIMARIES        MN_PRIMARIES_709
+
+// 1 = pixel row p_Y == 0 is the BOTTOM row of the image (OpenGL style).
+// 0 = pixel row p_Y == 0 is the TOP row.
+// If scope traces / split halves appear upside-down in your Resolve version,
+// flip this single switch in all three files.
+#define MN_Y_ORIGIN_BOTTOM  1
+
+// Values of the "Input Encoding" combo box (see UI parameters in each file)
+#define MN_ENC_DISPLAY      0   // already display-referred: analyse as is
+#define MN_ENC_LIN_709      1   // scene/display linear, analyse via Rec.709 OETF
+#define MN_ENC_LIN_SRGB     2   // scene/display linear, analyse via sRGB OETF
+
+#define MN_PI               3.14159265f
+
+#if MN_PRIMARIES == MN_PRIMARIES_2020
+  #define MN_KR 0.2627f
+  #define MN_KB 0.0593f
+#elif MN_PRIMARIES == MN_PRIMARIES_P3D65
+  #define MN_KR 0.2290f
+  #define MN_KB 0.0793f
+#else
+  #define MN_KR 0.2126f
+  #define MN_KB 0.0722f
+#endif
+#define MN_KG        (1.0f - MN_KR - MN_KB)
+#define MN_CB_SCALE  (2.0f * (1.0f - MN_KB))   // Cb = (B' - Y') / MN_CB_SCALE  -> +-0.5
+#define MN_CR_SCALE  (2.0f * (1.0f - MN_KR))   // Cr = (R' - Y') / MN_CR_SCALE  -> +-0.5
+
+// ---- Small math helpers ----------------------------------------------------
+__DEVICE__ float mn_clamp01(float x)
+{
+    return _fminf(_fmaxf(x, 0.0f), 1.0f);
+}
+
+__DEVICE__ float mn_smooth(float e0, float e1, float x)
+{
+    float t = mn_clamp01((x - e0) / _fmaxf(e1 - e0, 0.000001f));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+__DEVICE__ float mn_lerp(float a, float b, float t)
+{
+    return a + (b - a) * t;
+}
+
+__DEVICE__ float3 mn_mix3(float3 a, float3 b, float t)
+{
+    return make_float3(a.x + (b.x - a.x) * t,
+                       a.y + (b.y - a.y) * t,
+                       a.z + (b.z - a.z) * t);
+}
+
+// Normalised vertical position measured from the TOP edge (0 = top, 1 = bottom)
+__DEVICE__ float mn_ny_top(int y, int h)
+{
+    float n = ((float)y + 0.5f) / (float)h;
+#if MN_Y_ORIGIN_BOTTOM
+    return 1.0f - n;
+#else
+    return n;
+#endif
+}
+
+// ---- Transfer functions ----------------------------------------------------
+__DEVICE__ float mn_oetf_709(float l)
+{
+    l = _fmaxf(l, 0.0f);
+    if (l < 0.018f) return 4.5f * l;
+    return 1.099f * _powf(l, 0.45f) - 0.099f;
+}
+
+__DEVICE__ float mn_eotf_709(float v)
+{
+    v = _fmaxf(v, 0.0f);
+    if (v < 0.081f) return v / 4.5f;
+    return _powf((v + 0.099f) / 1.099f, 1.0f / 0.45f);
+}
+
+__DEVICE__ float mn_oetf_srgb(float l)
+{
+    l = _fmaxf(l, 0.0f);
+    if (l <= 0.0031308f) return 12.92f * l;
+    return 1.055f * _powf(l, 1.0f / 2.4f) - 0.055f;
+}
+
+__DEVICE__ float mn_eotf_srgb(float v)
+{
+    v = _fmaxf(v, 0.0f);
+    if (v <= 0.04045f) return v / 12.92f;
+    return _powf((v + 0.055f) / 1.055f, 2.4f);
+}
+
+// Input value -> analysis value (display-referred code value)
+__DEVICE__ float mn_to_analysis(float v, int enc)
+{
+    if (enc == MN_ENC_LIN_709)  return mn_oetf_709(v);
+    if (enc == MN_ENC_LIN_SRGB) return mn_oetf_srgb(v);
+    return v;
+}
+
+// Analysis value -> output value (same encoding as the input)
+__DEVICE__ float mn_from_analysis(float v, int enc)
+{
+    if (enc == MN_ENC_LIN_709)  return mn_eotf_709(v);
+    if (enc == MN_ENC_LIN_SRGB) return mn_eotf_srgb(v);
+    return v;
+}
+
+__DEVICE__ float3 mn_decode3(float3 v, int enc)
+{
+    return make_float3(mn_from_analysis(v.x, enc),
+                       mn_from_analysis(v.y, enc),
+                       mn_from_analysis(v.z, enc));
+}
+
+// ---- Luma / chroma / saturation (all on encoded values) --------------------
+__DEVICE__ float mn_luma(float r, float g, float b)
+{
+    return MN_KR * r + MN_KG * g + MN_KB * b;          // Y'
+}
+
+__DEVICE__ float mn_cb(float r, float g, float b)
+{
+    return (b - mn_luma(r, g, b)) / MN_CB_SCALE;
+}
+
+__DEVICE__ float mn_cr(float r, float g, float b)
+{
+    return (r - mn_luma(r, g, b)) / MN_CR_SCALE;
+}
+
+// Vectorscope angle in degrees [0,360): 0 deg = +Cb axis, counter-clockwise,
+// +Cr up. For Rec.709 this puts red at ~103 deg and yellow at ~175 deg.
+__DEVICE__ float mn_angle_deg(float cb, float cr)
+{
+    float a = _atan2f(cr, cb) * (180.0f / MN_PI);
+    if (a < 0.0f) a += 360.0f;
+    return a;
+}
+
+// Saturation = max(R',G',B') - min(R',G',B').
+// This is not an arbitrary choice: the Cb/Cr projection of the RGB cube is a
+// hexagon, and the ratio (chroma radius) / (hexagon radius in the same
+// direction) works out to exactly max - min. So 1.0 = the outer rim of the
+// vectorscope hexagon, 0.75 = 75 percent of the way to that rim.
+__DEVICE__ float mn_sat(float r, float g, float b)
+{
+    return _fmaxf(r, _fmaxf(g, b)) - _fminf(r, _fminf(g, b));
+}
+
+// ============================================================================
+//  END OF MN COLOR MODULE
+// ============================================================================
+
+// ---- UI --------------------------------------------------------------------
+DEFINE_UI_PARAMS(p_InputEnc, Input Encoding, DCTLUI_COMBO_BOX, 0, { ENC_DISPLAY, ENC_LIN709, ENC_LINSRGB }, { Display referred as is, Scene linear to Rec709 OETF, Scene linear to sRGB OETF })
+DEFINE_UI_PARAMS(p_Thick, Trace Thickness, DCTLUI_SLIDER_FLOAT, 0.05, 0, 0.25, 0.001)
+DEFINE_UI_PARAMS(p_RgbOp, RGB Opacity, DCTLUI_SLIDER_FLOAT, 0.85, 0, 1, 0.001)
+DEFINE_UI_PARAMS(p_LumaOp, Luma Opacity, DCTLUI_SLIDER_FLOAT, 0.6, 0, 1, 0.001)
+DEFINE_UI_PARAMS(p_GuideOp, Guides Line Opacity, DCTLUI_SLIDER_FLOAT, 0.2, 0, 1, 0.001)
+DEFINE_UI_PARAMS(p_DarkBG, Darken BG, DCTLUI_SLIDER_FLOAT, 0.8, 0, 1, 0.001)
+DEFINE_UI_PARAMS(p_Parade, RGB Parade, DCTLUI_CHECK_BOX, 1)
+DEFINE_UI_PARAMS(p_ParadeClip, RGB Parade Clipping, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_Wave, RGB Waveform, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_WaveClip, RGB Waveform Clipping, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_RgbMax, RGB Max, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_LumaMax, Luma Max, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_LumaMin, Luma Min, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(p_LumaArea, Luma Area, DCTLUI_CHECK_BOX, 0)
+
+// ---- Sampling configuration (accuracy vs speed) ----------------------------
+// 1 = every row / column is read (exact). N = every Nth is read.
+#define MN_SAMPLE_STRIDE_Y   1   // rows scanned inside a source column
+#define MN_SAMPLE_STRIDE_X   1   // source columns scanned per scope column (parade: 3 per scope column)
+
+// ---- Look ------------------------------------------------------------------
+// Waveform density: each hit adds MN_WF_GAIN (scaled for stride) to the
+// brightness of its 1-row-high bin; ~1/MN_WF_GAIN hits per bin saturate it.
+#define MN_WF_GAIN        0.25f
+// Values at/above HI or at/below LO count as clipped (analysis values).
+#define MN_CLIP_HI        0.999f
+#define MN_CLIP_LO        0.001f
+// Height of the clip marker bands at the top / bottom of the scope (fraction of
+// height). The bands are always at least 2 pixel rows tall.
+#define MN_CLIP_BAND      0.015f
+
+#define MN_COL_R          make_float3(1.00f, 0.15f, 0.15f)
+#define MN_COL_G          make_float3(0.15f, 1.00f, 0.15f)
+#define MN_COL_B          make_float3(0.25f, 0.45f, 1.00f)
+#define MN_COL_LUMA_MAX   make_float3(1.00f, 0.95f, 0.55f)
+#define MN_COL_LUMA_MIN   make_float3(0.55f, 0.90f, 1.00f)
+#define MN_COL_LUMA_AREA  make_float3(0.90f, 0.90f, 0.90f)
+#define MN_COL_GUIDE      make_float3(1.00f, 1.00f, 1.00f)
+
+// Soft line profile: 1 at the trace value, 0 at halfThick distance.
+__DEVICE__ float mn_trace_alpha(float v, float traceValue, float halfThick)
+{
+    return 1.0f - mn_smooth(0.0f, halfThick, _fabs(v - traceValue));
+}
+
+// ---- Kernel ----------------------------------------------------------------
+__DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, __TEXTURE__ p_TexR, __TEXTURE__ p_TexG, __TEXTURE__ p_TexB)
+{
+    int enc = p_InputEnc;
+
+    float oR = _tex2D(p_TexR, p_X, p_Y);
+    float oG = _tex2D(p_TexG, p_X, p_Y);
+    float oB = _tex2D(p_TexB, p_X, p_Y);
+
+    int lumaOn = 0;
+    if (p_LumaMax || p_LumaMin || p_LumaArea) lumaOn = 1;
+    int anyScope = 0;
+    if (p_Parade || p_ParadeClip || p_Wave || p_WaveClip || p_RgbMax || lumaOn) anyScope = 1;
+
+    // Nothing selected: pass-through.
+    if (anyScope == 0) return make_float3(oR, oG, oB);
+
+    float H = (float)p_Height;
+
+    // ---- Layout: parade (3 panels R|G|B) if a parade mode is on, else one panel.
+    int layoutParade = 0;
+    if (p_Parade || p_ParadeClip) layoutParade = 1;
+    int panels = 1;
+    if (layoutParade) panels = 3;
+    int pw = p_Width / panels;
+    if (pw < 1) pw = 1;
+    int panel = 0;
+    if (layoutParade)
+    {
+        panel = p_X / pw;
+        if (panel > 2) panel = 2;
+    }
+    int lx = p_X - panel * pw;
+    if (lx > pw - 1) lx = pw - 1;
+
+    // Source columns [sxA, sxB) that feed this scope column (parade: 3 columns,
+    // waveform: exactly 1, so every source column is represented).
+    int sxA = (lx * p_Width) / pw;
+    int sxB = ((lx + 1) * p_Width) / pw;
+    if (sxB <= sxA) sxB = sxA + 1;
+
+    // Which channels are drawn in this panel, and which must be read.
+    int showR = 1; int showG = 1; int showB = 1;
+    if (layoutParade)
+    {
+        showR = (panel == 0) ? 1 : 0;
+        showG = (panel == 1) ? 1 : 0;
+        showB = (panel == 2) ? 1 : 0;
+    }
+    int needR = 1; int needG = 1; int needB = 1;
+    if (layoutParade && lumaOn == 0)
+    {
+        needR = showR; needG = showG; needB = showB;
+    }
+
+    int densityOn = 0;
+    if (p_Parade || p_Wave) densityOn = 1;
+    int clipOn = 0;
+    if (p_ParadeClip || p_WaveClip) clipOn = 1;
+
+    // Value represented by this output row, and the 1-row-high bin around it.
+    float v = 1.0f - mn_ny_top(p_Y, p_Height);
+    float binLo = v - 0.5f / H;
+    float binHi = v + 0.5f / H;
+
+    // ---- Column scan -------------------------------------------------------
+    float maxR = -10.0f; float maxG = -10.0f; float maxB = -10.0f;
+    float maxL = -10.0f; float minL = 10.0f;
+    float hitR = 0.0f; float hitG = 0.0f; float hitB = 0.0f;
+    int hiR = 0; int hiG = 0; int hiB = 0;
+    int loR = 0; int loG = 0; int loB = 0;
+    float ncols = 0.0f;
+
+    for (int sx = sxA; sx < sxB; sx += MN_SAMPLE_STRIDE_X)
+    {
+        ncols += 1.0f;
+        for (int ry = 0; ry < p_Height; ry += MN_SAMPLE_STRIDE_Y)
+        {
+            float sr = 0.0f; float sg = 0.0f; float sb = 0.0f;
+            if (needR) sr = mn_to_analysis(_tex2D(p_TexR, sx, ry), enc);
+            if (needG) sg = mn_to_analysis(_tex2D(p_TexG, sx, ry), enc);
+            if (needB) sb = mn_to_analysis(_tex2D(p_TexB, sx, ry), enc);
+
+            if (lumaOn)
+            {
+                float yl = mn_clamp01(mn_luma(sr, sg, sb));
+                maxL = _fmaxf(maxL, yl);
+                minL = _fminf(minL, yl);
+            }
+            if (needR)
+            {
+                float cr = mn_clamp01(sr);
+                maxR = _fmaxf(maxR, cr);
+                if (cr >= binLo && cr < binHi) hitR += 1.0f;
+                if (sr >= MN_CLIP_HI) hiR = 1;
+                if (sr <= MN_CLIP_LO) loR = 1;
+            }
+            if (needG)
+            {
+                float cg = mn_clamp01(sg);
+                maxG = _fmaxf(maxG, cg);
+                if (cg >= binLo && cg < binHi) hitG += 1.0f;
+                if (sg >= MN_CLIP_HI) hiG = 1;
+                if (sg <= MN_CLIP_LO) loG = 1;
+            }
+            if (needB)
+            {
+                float cb = mn_clamp01(sb);
+                maxB = _fmaxf(maxB, cb);
+                if (cb >= binLo && cb < binHi) hitB += 1.0f;
+                if (sb >= MN_CLIP_HI) hiB = 1;
+                if (sb <= MN_CLIP_LO) loB = 1;
+            }
+        }
+    }
+
+    // ---- Compose -----------------------------------------------------------
+    float dk = 1.0f - mn_clamp01(p_DarkBG);
+    float3 res = make_float3(mn_to_analysis(oR, enc) * dk,
+                             mn_to_analysis(oG, enc) * dk,
+                             mn_to_analysis(oB, enc) * dk);
+
+    // Guides: 0/25/50/75/100 percent lines and parade panel separators
+    float gi = _floorf(v * 4.0f + 0.5f);
+    int onGuide = 0;
+    if (_fabs(v - gi * 0.25f) * H < 0.75f) onGuide = 1;
+    if (layoutParade)
+    {
+        float xf = (float)p_X + 0.5f;
+        if (_fabs(xf - (float)pw) < 0.75f || _fabs(xf - 2.0f * (float)pw) < 0.75f) onGuide = 1;
+    }
+    if (onGuide) res = mn_mix3(res, MN_COL_GUIDE, p_GuideOp);
+
+    // Luma area: band between per-column luma min and max
+    if (p_LumaArea)
+    {
+        if (v >= minL && v <= maxL) res = mn_mix3(res, MN_COL_LUMA_AREA, 0.4f * p_LumaOp);
+    }
+
+    // Density (parade / waveform)
+    if (densityOn)
+    {
+        float k = (float)MN_SAMPLE_STRIDE_Y * MN_WF_GAIN / _fmaxf(ncols, 1.0f);
+        float dR = 0.0f; float dG = 0.0f; float dB = 0.0f;
+        if (showR) dR = mn_clamp01(hitR * k) * p_RgbOp;
+        if (showG) dG = mn_clamp01(hitG * k) * p_RgbOp;
+        if (showB) dB = mn_clamp01(hitB * k) * p_RgbOp;
+        res = make_float3(res.x + dR, res.y + dG, res.z + dB);
+    }
+
+    float halfThick = _fmaxf(0.5f * p_Thick, 1.0f / H);
+
+    // RGB Max traces
+    if (p_RgbMax)
+    {
+        if (showR) res = mn_mix3(res, MN_COL_R, mn_trace_alpha(v, maxR, halfThick) * p_RgbOp);
+        if (showG) res = mn_mix3(res, MN_COL_G, mn_trace_alpha(v, maxG, halfThick) * p_RgbOp);
+        if (showB) res = mn_mix3(res, MN_COL_B, mn_trace_alpha(v, maxB, halfThick) * p_RgbOp);
+    }
+    // Luma traces
+    if (p_LumaMax) res = mn_mix3(res, MN_COL_LUMA_MAX, mn_trace_alpha(v, maxL, halfThick) * p_LumaOp);
+    if (p_LumaMin) res = mn_mix3(res, MN_COL_LUMA_MIN, mn_trace_alpha(v, minL, halfThick) * p_LumaOp);
+
+    // Clipping markers: band at the top (highs) / bottom (lows) of the scope,
+    // lit if any scanned sample in this scope column reached the limit.
+    // Marker color encodes WHICH channels clipped (bright = clipped, dim = not).
+    if (clipOn)
+    {
+        float band = _fmaxf(MN_CLIP_BAND, 2.0f / H);
+        if (v >= 1.0f - band)
+        {
+            if (hiR || hiG || hiB)
+                res = make_float3(hiR ? 1.0f : 0.2f, hiG ? 1.0f : 0.2f, hiB ? 1.0f : 0.2f);
+        }
+        if (v <= band)
+        {
+            if (loR || loG || loB)
+                res = make_float3(loR ? 1.0f : 0.2f, loG ? 1.0f : 0.2f, loB ? 1.0f : 0.2f);
+        }
+    }
+
+    return mn_decode3(res, enc);
+}
